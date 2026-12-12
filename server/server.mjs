@@ -4,7 +4,9 @@
 // after 120 seconds; longer work is picked up by polling get_claude_code_job.
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
 const CLAUDE_CODE_PACKAGE = "@anthropic-ai/claude-code@2.1.315";
@@ -16,6 +18,7 @@ const MAX_RESULT_CHARS = 60_000;
 const MAX_STDERR_CHARS = 4_000;
 const CANCEL_KILL_DELAY_MS = 5_000;
 const AUTH_STATUS_TIMEOUT_MS = 90_000;
+const JOB_DIR = join(tmpdir(), `claude-code-on-devin-jobs-${process.getuid?.() ?? "local"}`);
 
 const jobs = new Map();
 
@@ -23,9 +26,6 @@ function billing() {
   const mode = process.env.CLAUDE_CODE_BILLING || "auto";
   if (!["auto", "subscription", "api_key"].includes(mode)) {
     throw new Error("CLAUDE_CODE_BILLING must be auto, subscription, or api_key");
-  }
-  if (mode === "api_key" && !process.env.ANTHROPIC_API_KEY) {
-    throw new Error("CLAUDE_CODE_BILLING is api_key but ANTHROPIC_API_KEY is empty");
   }
   return mode;
 }
@@ -37,8 +37,12 @@ const SETUP_HELP =
 
 // Claude Code prefers ANTHROPIC_API_KEY over subscription credentials, so a key
 // left in the environment must be removed for a saved token to take effect.
-function childEnv() {
+function childEnv(requireCredential = false) {
   const mode = billing();
+  if (mode === "api_key" && !process.env.ANTHROPIC_API_KEY) {
+    const message = "CLAUDE_CODE_BILLING is api_key but ANTHROPIC_API_KEY is empty";
+    throw new Error(requireCredential ? `${message}. ${SETUP_HELP}` : message);
+  }
   const env = { ...process.env };
   delete env.CLAUDE_CODE_BILLING;
   if (!env.CLAUDE_CODE_OAUTH_TOKEN || mode === "api_key") {
@@ -46,6 +50,9 @@ function childEnv() {
   }
   if (!env.ANTHROPIC_API_KEY || mode === "subscription" || env.CLAUDE_CODE_OAUTH_TOKEN) {
     delete env.ANTHROPIC_API_KEY;
+  }
+  if (requireCredential && !env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_API_KEY) {
+    throw new Error(SETUP_HELP);
   }
   return env;
 }
@@ -112,6 +119,7 @@ function buildArgs(input) {
 }
 
 function recordEvent(job, event) {
+  const previousSessionId = job.sessionId;
   if (event.type === "system" && event.subtype === "init") {
     job.sessionId = event.session_id;
     job.model = event.model;
@@ -129,6 +137,7 @@ function recordEvent(job, event) {
     job.result = event;
     job.sessionId = event.session_id ?? job.sessionId;
   }
+  if (job.sessionId !== previousSessionId) persistJob(job);
 }
 
 function startJob(input) {
@@ -138,7 +147,7 @@ function startJob(input) {
   if (typeof input.cwd !== "string" || !statSync(input.cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`cwd is not a directory: ${input.cwd}`);
   }
-  const env = childEnv();
+  const env = childEnv(true);
   // As root, Claude Code refuses to skip permission checks unless it is told the
   // machine is a sandbox.
   if (permissionMode(input) === "bypassPermissions" && process.getuid?.() === 0) {
@@ -156,6 +165,7 @@ function startJob(input) {
     id: randomUUID(),
     child,
     status: "running",
+    sessionId: input.resume_session_id,
     startedAt: Date.now(),
     toolUses: 0,
     stderr: "",
@@ -168,6 +178,7 @@ function startJob(input) {
       job.exitCode = exitCode;
       job.spawnError = error;
       job.finishedAt = Date.now();
+      persistJob(job);
       resolve();
     };
     child.on("error", (error) => finish("failed", null, error.message));
@@ -189,6 +200,7 @@ function startJob(input) {
     }
   });
   jobs.set(job.id, job);
+  persistJob(job);
   pruneJobs();
   return job;
 }
@@ -260,14 +272,75 @@ async function waitFor(job, seconds) {
   clearTimeout(timer);
 }
 
-function getJob(jobId) {
-  const job = jobs.get(jobId);
-  if (!job) {
-    throw new Error(
-      `Unknown job ${jobId}. Jobs live in the server process and end with it; resume the work with resume_session_id if you have the session_id.`,
-    );
+function jobPath(jobId) {
+  const dir = lstatSync(JOB_DIR);
+  if (!dir.isDirectory() || (process.getuid && (dir.uid !== process.getuid() || (dir.mode & 0o077)))) {
+    throw new Error("Claude Code job directory is not private");
   }
-  return job;
+  return join(JOB_DIR, `${jobId}.json`);
+}
+
+function persistJob(job) {
+  let tempPath;
+  try {
+    const summary = job.status === "running"
+      ? { job_id: job.id, status: job.status, session_id: job.sessionId }
+      : describeJob(job);
+    const credentials = [process.env.CLAUDE_CODE_OAUTH_TOKEN, process.env.ANTHROPIC_API_KEY]
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    const safeValue = (value) => {
+      if (typeof value === "string") {
+        return credentials.reduce((text, credential) => text.replaceAll(credential, "[REDACTED]"), value);
+      }
+      if (value === null || typeof value === "number") return value;
+    };
+    for (const [key, value] of Object.entries(summary)) {
+      if (key === "job_id" || key === "status") continue;
+      summary[key] = Array.isArray(value)
+        ? value.map(safeValue).filter((item) => item !== undefined)
+        : safeValue(value);
+    }
+    mkdirSync(JOB_DIR, { recursive: true, mode: 0o700 });
+    const path = jobPath(job.id);
+    tempPath = `${path}.${randomUUID()}.tmp`;
+    writeFileSync(tempPath, JSON.stringify({
+      started_at: job.startedAt,
+      updated_at: Date.now(),
+      finished_at: job.finishedAt,
+      summary,
+    }), { flag: "wx", mode: 0o600 });
+    renameSync(tempPath, path);
+  } catch {
+    process.stderr.write("Claude Code could not save job state. It may not be available after a restart.\n");
+    if (tempPath) {
+      try {
+        rmSync(tempPath, { force: true });
+      } catch {
+        // Preserve live job handling if the state directory is unavailable.
+      }
+    }
+  }
+}
+
+function describePersistedJob(jobId) {
+  if (typeof jobId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(jobId)) {
+    try {
+      const { summary, started_at, updated_at } = JSON.parse(readFileSync(jobPath(jobId), "utf8"));
+      if (summary.status !== "running") return summary;
+      return {
+        ...summary,
+        status: "interrupted",
+        elapsed_seconds: Math.round((updated_at - started_at) / 1000),
+        next_step: summary.session_id
+          ? "Start a new run_claude_code call with this session_id as resume_session_id."
+          : "No session_id was recorded. Start a new run_claude_code call.",
+      };
+    } catch (error) {
+      if (error.code !== "ENOENT") throw new Error(`Could not read saved state for job ${jobId}.`);
+    }
+  }
+  throw new Error(`Unknown job ${jobId}. Resume the work with resume_session_id if you have the session_id.`);
 }
 
 function signalJob(job, signal) {
@@ -370,7 +443,8 @@ const TOOLS = [
     annotations: { readOnlyHint: true },
     handler: async ({ job_id, wait_seconds }) => {
       const wait = clampWait(wait_seconds);
-      const job = getJob(job_id);
+      const job = jobs.get(job_id);
+      if (!job) return describePersistedJob(job_id);
       await waitFor(job, wait);
       return describeJob(job);
     },
@@ -387,7 +461,8 @@ const TOOLS = [
     },
     annotations: { destructiveHint: true },
     handler: async ({ job_id }) => {
-      const job = getJob(job_id);
+      const job = jobs.get(job_id);
+      if (!job) return describePersistedJob(job_id);
       stopJob(job);
       await waitFor(job, (CANCEL_KILL_DELAY_MS + 1000) / 1000);
       return describeJob(job);
