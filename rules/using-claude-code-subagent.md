@@ -41,7 +41,7 @@ Claude Code cannot see this conversation. Include the goal, the relevant files, 
 
 - A `running` status with a `job_id` means the work is still going. Poll with `get_claude_code_job`; do not start the same task again.
 - Stop a job you no longer need with `cancel_claude_code_job`.
-- Jobs end when the MCP server process ends. If a job is unknown, continue it by passing its `session_id` as `resume_session_id`.
+- After an MCP server restart, poll with the same `job_id` to recover the saved result or find out whether the job was interrupted. If the response includes a `session_id` for an interrupted job, continue it by passing that ID as `resume_session_id`.
 - Use `resume_session_id` for follow-ups on the same task, rather than a new run that has to rebuild the context.
 - Do not edit files in `cwd` while a job is running there, and do not run two jobs that edit the same checkout at once.
 
